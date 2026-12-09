@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "parity-publish"
-version = "0.10.18"
+version = "0.10.19"
 dependencies = [
  "anyhow",
  "cargo",

@@ -1,0 +1,270 @@
+# Creates, signs and pushes the vX.Y.Z release tag from main. The tag push then
+# triggers release.yml, which packages the crate and publishes it.
+#
+# The version bump stays a normal PR: this workflow never edits Cargo.toml. The
+# `version` input is only a guard -- it has to match what is on main -- so
+# leaving it empty and typing the version out do the same thing.
+name: Release - create tag
+run-name: Create release tag${{ inputs.dry_run && ' (dry run)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release (X.Y.Z). Leave empty to use the version from Cargo.toml on main.
+        type: string
+        required: false
+      dry_run:
+        description: Run every check and sign the tag, but do not push it.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # To read the CI run of the commit being tagged.
+  actions: read
+
+concurrency:
+  group: tag-release
+
+jobs:
+  tag:
+    name: Create release tag
+    runs-on: ubuntu-latest
+    environment: release
+    # Bounds the wait for a CI run that is still going.
+    timeout-minutes: 45
+    defaults:
+      run:
+        # Naming the shell turns on pipefail, so a failed `curl | jq` stops the
+        # job instead of looking like an empty answer.
+        shell: bash
+    steps:
+      # The environment already refuses other branches. Kept here as well so the
+      # rule lives next to the code and survives a change of that setting.
+      - name: Check the run was started from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Release tags are created from main only, but this run was started from '$GITHUB_REF_NAME'."
+          exit 1
+
+      - name: Generate content write token for the release automation
+        id: generate_write_token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.RELEASE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      # No `ref`: this checks out the commit that was the tip of main when the
+      # run was started, so the tag lands on what the person starting it saw.
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.generate_write_token.outputs.token }}
+
+      - name: Resolve the version to release
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # The same query release.yml uses for its tag check, so the two agree.
+          metadata="$(cargo metadata --no-deps --format-version 1)"
+          crate="$(jq -r '.packages[0].name' <<< "$metadata")"
+          manifest="$(jq -r '.packages[0].version' <<< "$metadata")"
+
+          version="${INPUT_VERSION#v}"
+          version="${version:-$manifest}"
+
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$version' is not a plain X.Y.Z version."
+            exit 1
+          fi
+          if [ "$version" != "$manifest" ]; then
+            echo "::error::Version $version was requested, but Cargo.toml on main is at $manifest. Merge the version bump first, or leave the input empty."
+            exit 1
+          fi
+
+          sha="$(git rev-parse HEAD)"
+          echo "Releasing $crate $version from $sha"
+          {
+            echo "crate=$crate"
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      # crates.io never lets a version number be reused, yanked ones included,
+      # and the publish automation silently skips versions that already exist:
+      # tagging one would give a green release that published nothing. The
+      # sparse index is what cargo itself reads, and it lists yanked versions.
+      - name: Check the version is not on crates.io yet
+        env:
+          CRATE: ${{ steps.version.outputs.crate }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Index path for crate names of four or more characters.
+          index="https://index.crates.io/${CRATE:0:2}/${CRATE:2:2}/$CRATE"
+          published="$(curl --fail --silent --show-error --retry 3 "$index" | jq -r '.vers')"
+          if [ -z "$published" ]; then
+            echo "::error::Could not read the published versions of $CRATE from $index."
+            exit 1
+          fi
+
+          if grep -Fxq "$VERSION" <<< "$published"; then
+            latest="$(sort -V <<< "$published" | tail -n 1)"
+            echo "::error title=Version bump needed::$CRATE $VERSION is already on crates.io (latest published: $latest). Bump the version in Cargo.toml and Cargo.lock, merge that to main, then run this workflow again."
+            exit 1
+          fi
+          echo "$CRATE $VERSION is not on crates.io yet."
+
+      - name: Check the tag is new
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          existing="$(git ls-remote --tags --refs origin 'refs/tags/v*' | sed 's|.*refs/tags/||')"
+
+          if grep -Fxq "$TAG" <<< "$existing"; then
+            echo "::error::Tag $TAG already exists although its version is not on crates.io. Its release is probably still waiting for approval or has failed: check the Release workflow run for $TAG. If that release cannot be completed, delete the tag and its draft release, or bump the version, before running this workflow again."
+            exit 1
+          fi
+
+          # Only plain vX.Y.Z tags are compared: `sort -V` ranks v0.11.0-rc.1
+          # above v0.11.0, and a stray tag like vtest above every release.
+          newest="$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$existing" || true; } | sort -V | tail -n 1)"
+          if [ -n "$newest" ] && [ "$(printf '%s\n' "$newest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            echo "::error::$TAG is lower than the newest release tag $newest."
+            exit 1
+          fi
+          echo "$TAG is new (newest existing tag: ${newest:-none})."
+
+      # Deliberately the CI workflow's own run and not the commit's combined
+      # status: unrelated check runs (Dependabot) fail on main and would block
+      # every release. CI builds with --locked, so a green run also means
+      # Cargo.lock is current and `cargo package --locked` will not trip on it.
+      - name: Check CI passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          # Waits while CI is still going, e.g. right after the bump was merged.
+          # A run that is not registered yet, or a poll that fails, gets a few
+          # more tries before the job gives up.
+          misses=0
+          while :; do
+            if ci="$(gh run list --workflow ci.yml --branch main --event push --commit "$SHA" --limit 1 \
+              --json status,conclusion,url --jq '.[0] | select(.) | "\(.status)|\(.conclusion)|\(.url)"')" && [ -n "$ci" ]; then
+              misses=0
+              IFS='|' read -r status conclusion url <<< "$ci"
+              if [ "$status" = completed ]; then
+                break
+              fi
+              echo "CI is $status, checking again in 30s: $url"
+            else
+              misses=$((misses + 1))
+              if [ "$misses" -ge 5 ]; then
+                echo "::error::No CI run found for $SHA on main after $misses tries. Check that CI ran on that commit, then run this workflow again."
+                exit 1
+              fi
+              echo "No CI run for $SHA yet (try $misses of 5), checking again in 30s."
+            fi
+            sleep 30
+          done
+
+          if [ "$conclusion" != success ]; then
+            echo "::error::CI finished with '$conclusion' on $SHA: $url"
+            exit 1
+          fi
+          echo "CI passed: $url"
+
+      # The signing key never leaves KMS: pgpkms-git stands in for gpg and asks
+      # KMS for the signature. Pinned to the commit polkadot-sdk releases use.
+      - name: Install pgpkms
+        run: pip install git+https://github.com/paritytech-release/pgpkms.git@dc30e487d47f53d069831a4306377a3ec32638ae
+
+      - name: Create the signed tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SHA: ${{ steps.version.outputs.sha }}
+          # Fingerprint of the ParityReleases key that signs polkadot-sdk releases.
+          SIGNING_KEY: D8018FBB3F534D866A45998293C5FB5F6A367B51
+          PGP_KMS_KEY: ${{ secrets.PGP_KMS_SIGN_COMMITS_KEY }}
+          PGP_KMS_HASH: ${{ secrets.PGP_KMS_HASH }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_DEFAULT_REGION }}
+        run: |
+          pgpkms_git="$(command -v pgpkms-git)"
+          git config gpg.program "$pgpkms_git"
+          git config user.name "ParityReleases"
+          git config user.email "release-team@parity.io"
+          git config user.signingKey "$SIGNING_KEY"
+
+          git tag -s "$TAG" -m "Release $TAG" "$SHA"
+
+          # pgpkms-git only signs, and ignores which key git asks for. So before
+          # anything is pushed, verify the tag with real gpg against the public
+          # key KMS hands out, and check that it is the release key.
+          pgpkms export | gpg --batch --import
+          if ! status="$(git -c gpg.program=gpg verify-tag --raw "$TAG" 2>&1)"; then
+            echo "$status"
+            echo "::error::The signature on $TAG does not verify."
+            exit 1
+          fi
+          signer="$(awk '$2 == "VALIDSIG" { print $NF }' <<< "$status")"
+          if [ "$signer" != "$SIGNING_KEY" ]; then
+            echo "::error::$TAG is signed by '$signer', not by the release key $SIGNING_KEY. Check which KMS key PGP_KMS_SIGN_COMMITS_KEY points at."
+            exit 1
+          fi
+
+          # Printed without the signature: with it, anyone reading the log
+          # could recreate this tag object.
+          git cat-file tag "$TAG" | sed '/BEGIN PGP SIGNATURE/,$d'
+          echo "$TAG is signed by the release key $signer."
+
+      - name: Push the tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          git push origin "refs/tags/$TAG"
+
+          # Written here and not at the end, so it is there even if the check
+          # below fails.
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "Pushed signed tag [\`$TAG\`]($repo_url/releases/tag/$TAG) for \`$SHA\`."
+            echo
+            echo "The [Release workflow]($repo_url/actions/workflows/release.yml) has been triggered. Approve its \`crates-io\` environment to publish."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The signature itself was verified before the push. This asks GitHub for
+      # its own verdict, the one behind the "Verified" badge, which also needs
+      # the key to be registered with a GitHub account. By now the tag is out
+      # and release.yml is running, so a failure here is a flag for whoever
+      # approves the publish, not a rollback.
+      - name: Check GitHub verifies the signature
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          tag_sha="$(git rev-parse "refs/tags/$TAG")"
+          reason="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq '.verification.reason')"
+          if [ "$reason" != valid ]; then
+            echo "::error::$TAG was pushed and its release has started, but GitHub does not verify its signature ($reason)."
+            exit 1
+          fi
+          echo "GitHub verifies the signature on $TAG."
+
+      - name: Note the dry run
+        if: ${{ inputs.dry_run }}
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          echo "Dry run: \`$TAG\` was signed for \`$SHA\` and verified, but not pushed." >> "$GITHUB_STEP_SUMMARY"

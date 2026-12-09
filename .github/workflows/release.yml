@@ -3,7 +3,9 @@
 # packages the crate and dispatches to it. The crates.io token lives in that
 # repo, never here.
 #
-# Flow: bump the version, merge, then push a vX.Y.Z tag should be done separately.
+# Flow: bump the version, merge, then run the "Release - create tag" workflow
+# (tag-release.yml), which signs and pushes the vX.Y.Z tag from main. A tag
+# made any other way is refused here.
 # This workflow is triggered on the release tag push and drafts a release
 # with generated notes and packages the crate, then waits for a reviewer
 # to approve the `crates-io` environment before dispatching the publishing. Once
@@ -31,6 +33,62 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only tags made by the "Release - create tag" workflow may release: an
+      # annotated tag on a main commit, signed as the release automation. This
+      # runs first and needs no checkout, so a stray tag fails in seconds.
+      #
+      # The signature verdict is GitHub's, the one behind the "Verified" badge.
+      # GitHub only verifies a tag whose tagger email belongs to the account
+      # that owns the signing key, so "verified" plus the release tagger means
+      # the release key signed it.
+      #
+      # A tag push runs the copy of this file in the tagged commit, so this
+      # catches mistakes, not a branch that removes the check. Who may push v*
+      # tags at all is up to the "Release tags" ruleset.
+      - name: Check the tag was made by the release automation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          # The identity tag-release.yml signs with.
+          RELEASE_TAGGER: release-team@parity.io
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          hint="Release tags are created by the 'Release - create tag' workflow."
+
+          ref="$(gh api "$api/git/ref/tags/$TAG")"
+          if [ "$(jq -r '.object.type' <<< "$ref")" != tag ]; then
+            echo "::error::$TAG is a lightweight tag, so it is not signed. $hint"
+            exit 1
+          fi
+
+          tag="$(gh api "$api/git/tags/$(jq -r '.object.sha' <<< "$ref")")"
+          reason="$(jq -r '.verification.reason' <<< "$tag")"
+          tagger="$(jq -r '.tagger.email' <<< "$tag")"
+          commit="$(jq -r '.object.sha' <<< "$tag")"
+
+          if [ "$(jq -r '.verification.verified' <<< "$tag")" != true ]; then
+            echo "::error::GitHub does not verify the signature on $TAG ($reason). $hint"
+            exit 1
+          fi
+          if [ "$tagger" != "$RELEASE_TAGGER" ]; then
+            echo "::error::$TAG is signed by $tagger, not by the release automation ($RELEASE_TAGGER). $hint"
+            exit 1
+          fi
+          # The verified tag has to be the one this run builds.
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG points at $commit, but this run builds $GITHUB_SHA."
+            exit 1
+          fi
+
+          # main compared against the commit: "identical" or "ahead" means main
+          # contains it.
+          position="$(gh api "$api/compare/$GITHUB_SHA...main" --jq '.status')"
+          if [ "$position" != identical ] && [ "$position" != ahead ]; then
+            echo "::error::$TAG points at $GITHUB_SHA, which is not on main. $hint"
+            exit 1
+          fi
+          echo "$TAG is a verified release tag on main."
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
